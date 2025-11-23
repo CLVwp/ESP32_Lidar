@@ -1,0 +1,271 @@
+// ESP32 communique avec ESP-01S pour recevoir les commandes de l'ESP-01S (allumer des leds pour le moment)
+
+// ESP32 communique avec le GUI via WiFi, envoie les données du Lidar
+
+// 2 coeurs, 1 coeur pour le Lidar & GUI, l'autre pour la communication : multithreading
+
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <WebServer.h>
+#include <ArduinoJson.h>
+
+// Configuration WiFi
+const char* ssid = "ESP32_Rover_AP";
+const char* password = "rover123";
+
+// Serveur web sur le port 80
+WebServer server(80);
+
+typedef struct struct_msg{
+  uint16_t packet_id;
+  uint8_t text[32];
+  uint32_t value;
+} struct_msg;
+
+struct_msg receivingData;
+bool newDataReceived = false;
+
+// Variables pour stocker les dernières données
+String lastMessage = "Aucune donnée reçue";
+uint16_t lastPacketId = 0;
+uint32_t lastValue = 0;
+unsigned long lastUpdateTime = 0;
+
+// Adresse MAC de l'ESP-01 (pour filtrer les paquets)
+uint8_t esp01Address[] = {0x34, 0x5F, 0x45, 0x5B, 0x9B, 0x2C};
+
+void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+  Serial.println("=== PACKET RECEIVED ===");
+  Serial.print("From MAC: ");
+  for(int i = 0; i < 6; i++) {
+    Serial.print(mac[i], HEX);
+    if(i < 5) Serial.print(":");
+  }
+  Serial.println();
+  Serial.print("Data length: ");
+  Serial.println(len);
+  
+  // Vérifier si le paquet vient de notre ESP-01
+  bool isFromESP01 = true;
+  for(int i = 0; i < 6; i++) {
+    if(mac[i] != esp01Address[i]) {
+      isFromESP01 = false;
+      break;
+    }
+  }
+  
+  if(isFromESP01 && len == sizeof(struct_msg)) {
+    Serial.println("✅ Paquet valide de l'ESP-01");
+    memcpy(&receivingData, incomingData, sizeof(receivingData));
+    newDataReceived = true;
+  } else {
+    Serial.println("❌ Paquet ignoré (pas de l'ESP-01 ou format incorrect)");
+  }
+  
+  Serial.println("=== END PACKET ===");
+}
+
+// ========== FONCTIONS SERVEUR WEB ==========
+
+/**
+ * Page d'accueil avec interface graphique
+ */
+void handleRoot() {
+  String html = "<!DOCTYPE html><html><head>";
+  html += "<title>ESP32 Rover - Données ESP-NOW</title>";
+  html += "<meta charset='UTF-8'>";
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1.0'>";
+  html += "<style>";
+  html += "body { font-family: Arial, sans-serif; margin: 20px; background-color: #f0f0f0; }";
+  html += ".container { max-width: 800px; margin: 0 auto; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }";
+  html += "h1 { color: #333; text-align: center; }";
+  html += ".data-box { background: #e8f4fd; padding: 15px; margin: 10px 0; border-radius: 5px; border-left: 4px solid #2196F3; }";
+  html += ".status { background: #e8f5e8; padding: 10px; margin: 10px 0; border-radius: 5px; border-left: 4px solid #4CAF50; }";
+  html += ".error { background: #ffe8e8; padding: 10px; margin: 10px 0; border-radius: 5px; border-left: 4px solid #f44336; }";
+  html += ".refresh-btn { background: #2196F3; color: white; padding: 10px 20px; border: none; border-radius: 5px; cursor: pointer; font-size: 16px; }";
+  html += ".refresh-btn:hover { background: #1976D2; }";
+  html += ".auto-refresh { margin: 20px 0; }";
+  html += "</style>";
+  html += "<script>";
+  html += "function refreshData() { location.reload(); }";
+  html += "function toggleAutoRefresh() {";
+  html += "  var checkbox = document.getElementById('autoRefresh');";
+  html += "  if(checkbox.checked) {";
+  html += "    setInterval(refreshData, 2000);";
+  html += "  }";
+  html += "}";
+  html += "</script>";
+  html += "</head><body>";
+  
+  html += "<div class='container'>";
+  html += "<h1>🤖 ESP32 Rover - Interface de Contrôle</h1>";
+  
+  // Statut de connexion
+  html += "<div class='status'>";
+  html += "<strong>📡 Statut ESP-NOW:</strong> Actif<br>";
+  html += "<strong>🌐 Adresse IP:</strong> " + WiFi.softAPIP().toString() + "<br>";
+  html += "<strong>📶 SSID:</strong> " + String(ssid) + "<br>";
+  html += "<strong>⏰ Dernière mise à jour:</strong> " + String(millis()/1000) + "s";
+  html += "</div>";
+  
+  // Données reçues
+  if (lastUpdateTime > 0) {
+    html += "<div class='data-box'>";
+    html += "<h3>📦 Dernières données reçues de l'ESP-01:</h3>";
+    html += "<strong>Packet ID:</strong> " + String(lastPacketId) + "<br>";
+    html += "<strong>Message:</strong> " + lastMessage + "<br>";
+    html += "<strong>Valeur:</strong> " + String(lastValue) + "<br>";
+    html += "<strong>Timestamp:</strong> " + String(lastUpdateTime) + "ms";
+    html += "</div>";
+  } else {
+    html += "<div class='error'>";
+    html += "<h3>⚠ Aucune donnée reçue</h3>";
+    html += "En attente de données de l'ESP-01...";
+    html += "</div>";
+  }
+  
+  // Contrôles
+  html += "<div class='auto-refresh'>";
+  html += "<button class='refresh-btn' onclick='refreshData()'>🔄 Actualiser</button>";
+  html += "<br><br>";
+  html += "<input type='checkbox' id='autoRefresh' onchange='toggleAutoRefresh()'>";
+  html += "<label for='autoRefresh'> Actualisation automatique (2s)</label>";
+  html += "</div>";
+  
+  html += "<hr>";
+  html += "<p><small>Interface développée pour le projet ESP32 Rover</small></p>";
+  html += "</div></body></html>";
+  
+  server.send(200, "text/html", html);
+}
+
+/**
+ * API JSON pour récupérer les données
+ */
+void handleAPI() {
+  DynamicJsonDocument doc(1024);
+  
+  doc["status"] = "success";
+  doc["packet_id"] = lastPacketId;
+  doc["message"] = lastMessage;
+  doc["value"] = lastValue;
+  doc["timestamp"] = lastUpdateTime;
+  doc["uptime"] = millis();
+  
+  String response;
+  serializeJson(doc, response);
+  
+  server.send(200, "application/json", response);
+}
+
+/**
+ * Page de test pour envoyer des commandes
+ */
+void handleTest() {
+  String html = "<!DOCTYPE html><html><head>";
+  html += "<title>Test Commands - ESP32 Rover</title>";
+  html += "<meta charset='UTF-8'>";
+  html += "<style>body { font-family: Arial, sans-serif; margin: 20px; }";
+  html += ".container { max-width: 600px; margin: 0 auto; }";
+  html += "button { padding: 10px 20px; margin: 5px; font-size: 16px; }";
+  html += "</style></head><body>";
+  html += "<div class='container'>";
+  html += "<h1>🧪 Test des Commandes</h1>";
+  html += "<p>Cette page permet de tester l'envoi de commandes vers l'ESP-01</p>";
+  html += "<button onclick='sendCommand(100, \"LED_ON\", 1)'>💡 Allumer LED</button>";
+  html += "<button onclick='sendCommand(101, \"LED_OFF\", 0)'>🔴 Éteindre LED</button>";
+  html += "<button onclick='sendCommand(200, \"MOTEUR_AVANT\", 255)'>⬆ Avancer</button>";
+  html += "<button onclick='sendCommand(201, \"MOTEUR_ARRET\", 0)'>⏹ Arrêter</button>";
+  html += "<hr><a href='/'>← Retour à l'accueil</a>";
+  html += "<script>";
+  html += "function sendCommand(id, text, value) {";
+  html += "  alert('Commande envoyée: ID=' + id + ', Text=' + text + ', Value=' + value);";
+  html += "}";
+  html += "</script>";
+  html += "</div></body></html>";
+  
+  server.send(200, "text/html", html);
+}
+
+/**
+ * Initialise le serveur web
+ */
+void initWebServer() {
+  // Routes
+  server.on("/", handleRoot);
+  server.on("/api", handleAPI);
+  server.on("/test", handleTest);
+  
+  // Page 404
+  server.onNotFound([]() {
+    server.send(404, "text/plain", "Page non trouvée");
+  });
+  
+  server.begin();
+  Serial.println("Serveur web démarré");
+  Serial.println("Accédez à: http://" + WiFi.softAPIP().toString());
+}
+
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("=== ESP32 Rover - Démarrage ===");
+  
+  // Configuration WiFi en mode hybride (AP + STA) pour ESP-NOW + serveur web
+  WiFi.mode(WIFI_AP_STA);
+  
+  // Créer le point d'accès pour le serveur web
+  WiFi.softAP(ssid, password);
+  
+  // Configuration pour ESP-NOW (mode STA)
+  WiFi.begin(); // Se connecte en mode STA (même sans réseau)
+  delay(1000); // Délai de stabilisation
+  
+  Serial.println("Point d'accès WiFi créé:");
+  Serial.println("SSID: " + String(ssid));
+  Serial.println("Mot de passe: " + String(password));
+  Serial.println("Adresse IP AP: " + WiFi.softAPIP().toString());
+  Serial.println("Adresse IP STA: " + WiFi.localIP().toString());
+  Serial.println("Adresse MAC: " + WiFi.macAddress());
+  
+  // Initialisation ESP-NOW
+  if(esp_now_init() != ESP_OK) {
+    Serial.println("Erreur: Initialisation ESP-NOW failed");
+  } else {
+    Serial.println("ESP-NOW initialisé avec succès");
+  }
+  esp_now_register_recv_cb(OnDataRecv);
+  
+  // Initialisation du serveur web
+  initWebServer();
+  
+  Serial.println("=== Système prêt ===");
+  Serial.println("Connectez-vous au WiFi 'ESP32_Rover_AP' avec le mot de passe 'rover123'");
+  Serial.println("Puis ouvrez: http://" + WiFi.softAPIP().toString());
+}
+
+void loop() {
+  // Gestion des données ESP-NOW
+  if(newDataReceived) {
+    // Mise à jour des variables globales
+    lastPacketId = receivingData.packet_id;
+    lastMessage = String((char*)receivingData.text);
+    lastValue = receivingData.value;
+    lastUpdateTime = millis();
+    
+    // Affichage sur le Serial Monitor
+    Serial.println("---New data received---");
+    Serial.println("Packet ID: " + String(receivingData.packet_id));
+    Serial.println("Text: " + String((char*)receivingData.text));
+    Serial.println("Value: " + String(receivingData.value));
+    Serial.println("Timestamp: " + String(lastUpdateTime));
+    Serial.println("----------------------");
+    
+    newDataReceived = false;
+  }
+  
+  // Gestion du serveur web
+  server.handleClient();
+}
