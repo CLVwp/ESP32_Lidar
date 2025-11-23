@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <WebSocketsServer.h>
+#include <HTTPClient.h> // Ajout pour envoyer des commandes au Rover
 #include <ArduinoJson.h>
 #include <HardwareSerial.h>
 #include <freertos/FreeRTOS.h>
@@ -16,6 +17,13 @@
 // ============================================
 const char* ssid = "RoArm";
 const char* password = "12345678";
+
+// IP du Rover pour l'arrêt d'urgence
+const char* roverIP = "192.168.4.1"; 
+
+// Variable globale pour l'état d'urgence
+bool emergencyStopActive = false;
+unsigned long lastEmergencySend = 0;
 
 // ============================================
 // CONFIGURATION LIDAR & HARDWARE
@@ -100,7 +108,7 @@ const char* htmlPage = R"(
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>LD06 Radar 360°</title>
     <style>
-        body { margin: 0; background: #020617; color: #e2e8f0; font-family: sans-serif; overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+        body { margin: 0; background: #020617; color: #e2e8f0; font-family: sans-serif; overflow: hidden; height: 100vh; display: flex; flex-direction: column; transition: border 0.2s; }
         
         #header { 
             background: rgba(15, 23, 42, 0.9); 
@@ -237,6 +245,18 @@ const char* htmlPage = R"(
             ws.onmessage = (e) => {
                 try {
                     const data = JSON.parse(e.data);
+                    
+                    // Gestion Alerte Stop
+                    if(data.emergency) {
+                        document.body.style.border = "5px solid red";
+                        document.getElementById('ws-text').textContent = "⚠️ STOP OBSTACLE";
+                        document.getElementById('ws-text').style.color = "red";
+                    } else {
+                        document.body.style.border = "none";
+                        document.getElementById('ws-text').textContent = "En ligne";
+                        document.getElementById('ws-text').style.color = "#e2e8f0";
+                    }
+
                     if(data.points) processPoints(data.points);
                 } catch(err) {}
             };
@@ -295,6 +315,24 @@ const char* htmlPage = R"(
                 ctx.moveTo(cx, cy);
                 ctx.lineTo(cx + Math.cos(rad)*w, cy + Math.sin(rad)*w);
             }
+            ctx.stroke();
+            
+            // Zone de sécurité (Arc rouge devant)
+            // 0.5m = 500mm
+            const safeR = 500 * scale;
+            ctx.beginPath();
+            ctx.strokeStyle = 'rgba(239, 68, 68, 0.5)'; // Rouge semi-transparent
+            ctx.lineWidth = 2;
+            // Arc de -30° (330°) à +30° (30°)
+            ctx.arc(cx, cy, safeR, -Math.PI/2 - Math.PI/6, -Math.PI/2 + Math.PI/6);
+            ctx.stroke();
+            
+            // Lignes cone sécurité
+            ctx.beginPath();
+            ctx.moveTo(cx, cy);
+            ctx.lineTo(cx + Math.cos(-Math.PI/2 - Math.PI/6)*safeR, cy + Math.sin(-Math.PI/2 - Math.PI/6)*safeR);
+            ctx.moveTo(cx, cy);
+            ctx.lineTo(cx + Math.cos(-Math.PI/2 + Math.PI/6)*safeR, cy + Math.sin(-Math.PI/2 + Math.PI/6)*safeR);
             ctx.stroke();
 
             // Points Lidar
@@ -440,12 +478,28 @@ void lidarTask(void *parameter) {
   }
 }
 
+// Fonction pour envoyer le STOP d'urgence
+void sendEmergencyStop() {
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFiClient client;
+    HTTPClient http;
+    
+    // Commande JSON STOP: {"T":1,"L":0,"R":0} -> URL Encoded: %7B%22T%22%3A1%2C%22L%22%3A0%2C%22R%22%3A0%7D
+    String url = "http://";
+    url += roverIP;
+    url += "/js?json=%7B%22T%22%3A1%2C%22L%22%3A0%2C%22R%22%3A0%7D";
+    
+    http.begin(client, url);
+    http.setTimeout(100); // Timeout très court pour ne pas bloquer
+    http.GET();
+    http.end();
+    // Serial.println("!!! STOP D'URGENCE ENVOYÉ !!!");
+  }
+}
+
 // Core 1: WebSocket (Priorité Basse)
 void websocketTask(void *parameter) {
   static unsigned long lastSend = 0;
-  
-  // Optimisation: Buffer JSON statique pour éviter les allocations/fragmentation
-  // On le garde en mémoire vive (Heap) de façon permanente
   static DynamicJsonDocument doc(20000); 
 
   while (true) {
@@ -453,23 +507,51 @@ void websocketTask(void *parameter) {
     
     unsigned long now = millis();
     
-    // Nettoyage des vieux points
-    if (now % 100 == 0) {
+    bool obstacleDetected = false;
+    int obstacleCount = 0;
+
+    // Nettoyage et ANALYSE D'OBSTACLE
+    if (now % 50 == 0) { // Check rapide (20Hz)
         if (xSemaphoreTake(pointsMutex, 50) == pdTRUE) {
             for(int i=0; i<360; i++) {
-                // Persistance augmentée à 2s pour éviter le "drop" visuel
+                // 1. Nettoyage
                 if (now - points[i].lastUpdate > 2000) { 
                     points[i].valid = false;
                 }
+
+                // 2. Détection Obstacle (Zone de sécurité)
+                // Angle: De 330° (-30°) à 360° OU de 0° à 30° (+30°) -> Cône de 60° devant
+                // Distance: < 500mm (0.5m)
+                if (points[i].valid) {
+                    bool inFront = (points[i].angle > 330 || points[i].angle < 30);
+                    if (inFront && points[i].distance > 0 && points[i].distance < 500) {
+                        obstacleCount++;
+                    }
+                }
             }
             xSemaphoreGive(pointsMutex);
+        }
+
+        // Si plus de 5 points détectés (pour éviter le bruit), on active l'urgence
+        if (obstacleCount > 5) {
+            emergencyStopActive = true;
+            // Envoi du STOP toutes les 50ms pour écraser les commandes d'avance
+            if (now - lastEmergencySend > 50) {
+                sendEmergencyStop();
+                lastEmergencySend = now;
+            }
+        } else {
+            emergencyStopActive = false;
         }
     }
 
     // Envoi Client (20 FPS pour plus de fluidité, paquet allégé)
     if (now - lastSend > 50 && webSocket.connectedClients() > 0) {
-      doc.clear(); // Réutilise la mémoire sans réallouer
+      doc.clear(); 
       JsonArray pts = doc.createNestedArray("points");
+      
+      // On ajoute l'info d'urgence dans le JSON
+      doc["emergency"] = emergencyStopActive; 
       
       if (xSemaphoreTake(pointsMutex, 50) == pdTRUE) {
         for (int i = 0; i < 360; i++) {
